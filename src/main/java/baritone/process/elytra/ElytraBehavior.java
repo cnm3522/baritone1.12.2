@@ -45,6 +45,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.ChunkSource;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.material.Material;
@@ -128,7 +129,11 @@ public final class ElytraBehavior implements Helper {
         this.solverExecutor = Executors.newSingleThreadExecutor();
         this.nextTickBoostCounter = new int[2];
 
-        this.context = new NetherPathfinderContext(Baritone.settings().elytraNetherSeed.value);
+        this.context = new NetherPathfinderContext(
+                Baritone.settings().elytraNetherSeed.value,
+                Baritone.settings().elytraUseCache.value ? baritone.getWorldProvider().getCurrentWorld().directory.resolve("cache") : null,
+                ctx.world()
+        );
         this.boi = new BlockStateOctreeInterface(context);
     }
 
@@ -159,9 +164,18 @@ public final class ElytraBehavior implements Helper {
                 this.ticksNearUnchanged = 0;
             }
 
-            // Obstacles are more important than an incomplete path, handle those first.
-            this.pathfindAroundObstacles();
-            this.attemptNextSegment();
+            int minY = ctx.world().dimensionType().minY();
+            int y = ctx.playerFeet().y;
+            if (y >= minY && y < minY + context.maxHeight) {
+                context.readLock.lock();
+                try {
+                    // Obstacles are more important than an incomplete path, handle those first.
+                    this.pathfindAroundObstacles();
+                } finally {
+                    context.readLock.unlock();
+                }
+                this.attemptNextSegment();
+            }
         }
 
         public CompletableFuture<Void> pathToDestination() {
@@ -170,7 +184,7 @@ public final class ElytraBehavior implements Helper {
 
         public CompletableFuture<Void> pathToDestination(final BlockPos from) {
             final long start = System.nanoTime();
-            return this.path0(from, ElytraBehavior.this.destination, UnaryOperator.identity())
+            return this.path0(from, destinationFixed(), UnaryOperator.identity())
                     .thenRun(() -> {
                         final double distance = this.path.get(0).distanceTo(this.path.get(this.path.size() - 1));
                         if (this.completePath) {
@@ -201,7 +215,7 @@ public final class ElytraBehavior implements Helper {
             final List<BetterBlockPos> after = upToIncl.isPresent() ? this.path.subList(upToIncl.getAsInt() + 1, this.path.size()) : Collections.emptyList();
             final boolean complete = this.completePath;
 
-            return this.path0(ctx.playerFeet(), upToIncl.isPresent() ? this.path.get(upToIncl.getAsInt()) : ElytraBehavior.this.destination, segment -> segment.append(after.stream(), complete || (segment.isFinished() && !upToIncl.isPresent())))
+            return this.path0(ctx.playerFeet(), upToIncl.isPresent() ? fixDestination(this.path.get(upToIncl.getAsInt())) : destinationFixed(), segment -> segment.append(after.stream(), complete || (segment.isFinished() && !upToIncl.isPresent())))
                     .whenComplete((result, ex) -> {
                         this.recalculating = false;
                         if (ex != null) {
@@ -225,10 +239,10 @@ public final class ElytraBehavior implements Helper {
             final long start = System.nanoTime();
             final BetterBlockPos pathStart = this.path.get(afterIncl);
 
-            this.path0(pathStart, ElytraBehavior.this.destination, segment -> segment.prepend(before.stream()))
+            this.path0(pathStart, destinationFixed(), segment -> segment.prepend(before.stream()))
                     .thenRun(() -> {
                         final int recompute = this.path.size() - before.size() - 1;
-                        final double distance = this.path.get(0).distanceTo(this.path.get(recompute));
+                        final double distance = recompute > 0 ? this.path.get(0).distanceTo(this.path.get(recompute)) : 0;
 
                         if (this.completePath) {
                             logVerbose(String.format("Computed path (%.1f blocks in %.4f seconds)", distance, (System.nanoTime() - start) / 1e9d));
@@ -265,13 +279,13 @@ public final class ElytraBehavior implements Helper {
         private void setPath(final UnpackedSegment segment) {
             List<BetterBlockPos> path = segment.collect();
             if (ElytraBehavior.this.appendDestination) {
-                BlockPos dest = ElytraBehavior.this.destination;
+                BlockPos dest = destinationFixed();
                 BlockPos last = !path.isEmpty() ? path.get(path.size() - 1) : null;
                 if (last != null && ElytraBehavior.this.clearView(Vec3.atLowerCornerOf(dest), Vec3.atLowerCornerOf(last), false)) {
                     path.add(new BetterBlockPos(dest));
                 } else {
-                    logDirect("unable to land at " + ElytraBehavior.this.destination);
-                    process.landingSpotIsBad(new BetterBlockPos(ElytraBehavior.this.destination));
+                    logDirect("unable to land at " + dest);
+                    process.landingSpotIsBad(new BetterBlockPos(dest));
                 }
             }
             this.path = new NetherPath(path);
@@ -292,11 +306,11 @@ public final class ElytraBehavior implements Helper {
         // mickey resigned
         private CompletableFuture<Void> path0(BlockPos src, BlockPos dst, UnaryOperator<UnpackedSegment> operator) {
             return ElytraBehavior.this.context.pathFindAsync(src, dst)
-                    .thenApply(UnpackedSegment::from)
                     .thenApply(operator)
                     .thenAcceptAsync(this::setPath, ctx.minecraft()::execute);
         }
 
+        // required read lock to be held
         private void pathfindAroundObstacles() {
             if (this.recalculating) {
                 return;
@@ -336,7 +350,8 @@ public final class ElytraBehavior implements Helper {
                     // obstacle. where do we return to pathing?
                     // if the end of render distance is closer to goal, then that's fine, otherwise we'd be "digging our hole deeper" and making an already bad backtrack worse
                     OptionalInt rejoinMainPathAt;
-                    if (this.path.get(rangeEndExcl - 1).distanceSq(ElytraBehavior.this.destination) < ctx.playerFeet().distanceSq(ElytraBehavior.this.destination)) {
+                    var dest = destinationFixed();
+                    if (this.path.get(rangeEndExcl - 1).distanceSq(dest) < ctx.playerFeet().distanceSq(dest)) {
                         rejoinMainPathAt = OptionalInt.of(rangeEndExcl - 1); // rejoin after current render distance
                     } else {
                         rejoinMainPathAt = OptionalInt.empty(); // large backtrack detected. ignore render distance, rejoin later on
@@ -448,7 +463,7 @@ public final class ElytraBehavior implements Helper {
     public void onChunkEvent(ChunkEvent event) {
         if (event.isPostPopulate() && this.context != null) {
             final LevelChunk chunk = ctx.world().getChunk(event.getX(), event.getZ());
-            this.context.queueForPacking(chunk);
+            this.context.queueForPacking(chunk, boi);
         }
     }
 
@@ -501,16 +516,14 @@ public final class ElytraBehavior implements Helper {
                 LevelChunk chunk = chunkProvider.getChunk(x, z, false);
 
                 if (chunk != null && !chunk.isEmpty()) {
-                    this.context.queueForPacking(chunk);
+                    this.context.queueForPacking(chunk, boi);
                 }
             }
         }
     }
 
     public void onTick() {
-        synchronized (this.context.cullingLock) {
-            this.onTick0();
-        }
+        this.onTick0();
         final long now = System.currentTimeMillis();
         if ((now - this.timeLastCacheCull) / 1000 > Baritone.settings().elytraTimeBetweenCacheCullSecs.value) {
             this.context.queueCacheCulling(ctx.player().chunkPosition().x, ctx.player().chunkPosition().z, Baritone.settings().elytraCacheCullDistance.value, this.boi);
@@ -554,7 +567,7 @@ public final class ElytraBehavior implements Helper {
         final List<BetterBlockPos> path = this.pathManager.getPath();
         if (path.isEmpty()) {
             return;
-        } else if (this.destination == null) {
+        } else if (this.destination == null) { // null check why????
             this.pathManager.clear();
             return;
         }
@@ -577,7 +590,6 @@ public final class ElytraBehavior implements Helper {
         if (this.pathManager.getPath().isEmpty()) {
             return;
         }
-
         trySwapElytra();
 
         if (ctx.player().horizontalCollision) {
@@ -637,11 +649,19 @@ public final class ElytraBehavior implements Helper {
             this.pathManager.updatePlayerNear();
 
             final SolverContext context = this.new SolverContext(true);
-            this.solver = this.solverExecutor.submit(() -> this.solveAngles(context));
+            this.solver = this.solverExecutor.submit(() -> {
+                this.context.readLock.lock();
+                try {
+                    return this.solveAngles(context);
+                } finally {
+                   this.context.readLock.unlock();
+                }
+            });
             this.solveNextTick = false;
         }
     }
 
+    // calls passable which requires a read lock
     private Solution solveAngles(final SolverContext context) {
         final NetherPath path = context.path;
         final int playerNear = landingMode ? path.size() - 1 : context.playerNear;
@@ -1262,6 +1282,7 @@ public final class ElytraBehavior implements Helper {
         return new Vec3(motionX, motionY, motionZ);
     }
 
+    // any call to this must be done with the lock held
     private boolean passable(int x, int y, int z, boolean ignoreLava) {
         if (ignoreLava) {
             final Material mat = this.bsi.get0(x, y, z).getMaterial();
@@ -1322,5 +1343,22 @@ public final class ElytraBehavior implements Helper {
         if (Baritone.settings().elytraChatSpam.value) {
             logDebug(message);
         }
+    }
+
+    // so we don't get stuck trying to pathfind through the roof
+    private BetterBlockPos fixDestination(BetterBlockPos dst) {
+        if (ctx.world().dimension() == Level.NETHER) {
+            if (ctx.player().getY() >= 128 && dst.y < 128) {
+                return new BetterBlockPos(dst.x, 128, dst.z);
+            }
+            else if (ctx.player().getY() < 128 && dst.y >= 128) {
+                return new BetterBlockPos(dst.x, 64, dst.z);
+            }
+        }
+        return dst;
+    }
+
+    private BetterBlockPos destinationFixed() {
+        return fixDestination(this.destination);
     }
 }
